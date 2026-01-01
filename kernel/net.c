@@ -19,10 +19,49 @@ static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
 
 static struct spinlock netlock;
 
+//start
+//create sth new for os test5
+#define MAX_PORTS 65536
+int port_bindings[MAX_PORTS];
+
+static struct spinlock netlock;
+static struct spinlock portlock;
+
+#define UDP_QUEUE_LIMIT 16
+#define MAX_PORTS 65536
+ //udp包的结构
+struct udp_packet
+{
+  uint16 sport;
+  uint32 sip;
+  int len;
+  char payload[PGSIZE - sizeof(struct eth) - sizeof(struct ip) - sizeof(struct udp)];
+
+};
+//UDP队列的结构
+struct udp_queue{
+  struct udp_packet *packets[UDP_QUEUE_LIMIT];
+  int head;
+  int tail;
+  int count;
+};
+struct udp_queue udp_queues[MAX_PORTS];
+//end
+
+
+
 void
 netinit(void)
 {
   initlock(&netlock, "netlock");
+  //add for os test5
+  initlock(&portlock,"portlock");
+  memset(port_bindings,0,sizeof(port_bindings));
+  for(int i = 0 ;i<MAX_PORTS; i++){
+    udp_queues[i].head = 0;
+    udp_queues[i].tail = 0;
+    udp_queues[i].count = 0;
+  }
 }
 
 
@@ -36,9 +75,20 @@ sys_bind(void)
 {
   //
   // Your code here.
-  //
-
-  return -1;
+  //new for os test5
+  int port;
+  argint(0,&port);
+  if(port < 0 || port > MAX_PORTS -1){
+    return -1;
+  }
+  acquire(&portlock);
+  if(port_bindings[port] != 0){
+    release(&portlock);
+    return -1;
+  }
+  port_bindings[port] = myproc() -> pid;
+  release(&portlock);
+  return 0;
 }
 
 //
@@ -51,9 +101,21 @@ sys_unbind(void)
 {
   //
   // Optional: Your code here.
-  //
-
+  // new for os test5
+  int port;
+  argint(0,&port);
+  if(port < 0 || port > MAX_PORTS-1 ){
+    return -1;
+  }
+  acquire(&portlock);
+  if(port_bindings[port] == 0){
+    release(&portlock);
+    return -1;
+  }
+  port_bindings[port] = 0;
+  release(&portlock);
   return 0;
+
 }
 
 //
@@ -76,8 +138,43 @@ sys_recv(void)
 {
   //
   // Your code here.
-  //
-  return -1;
+  // new for os test5
+  int dport;
+  uint64 srcaddr,sportaddr,bufaddr;
+  int maxlen;
+
+  argint(0,&dport);
+  argaddr(1,&srcaddr);
+  argaddr(2,&sportaddr);
+  argaddr(3,&bufaddr);
+  argint(4,&maxlen);
+  acquire(&portlock);
+  if(port_bindings[dport] == 0){
+    release(&portlock);
+    return -1;
+  }
+  struct udp_queue *queue = &udp_queues[dport];
+  while (queue ->count ==0){
+    sleep(queue,&portlock);
+  }
+  struct udp_packet *packet = queue ->packets[queue ->head];
+  if(copyout(myproc()->pagetable,srcaddr,(char*)&packet ->sip,sizeof(packet ->sip))< 0 ||
+      copyout(myproc()->pagetable,sportaddr,(char *)&packet ->sport,sizeof(packet ->sport)) < 0){
+    release(&portlock);
+    return -1;
+  }
+
+  int copylen = packet ->len <maxlen ? packet->len : maxlen;
+  if(copyout(myproc() -> pagetable ,bufaddr, packet->payload,copylen) < 0){
+    release(&portlock);
+    return -1;
+  }
+  queue ->head = (queue -> head +1)% UDP_QUEUE_LIMIT;
+  queue ->count--;
+  kfree(packet);
+  release(&portlock);
+
+  return copylen;
 }
 
 // This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
@@ -190,7 +287,50 @@ ip_rx(char *buf, int len)
 
   //
   // Your code here.
-  //
+  // new for os test5
+  struct eth * eth = (struct eth *)buf;
+  // 解析 IP头
+  struct ip * ip = (struct ip *)(eth +1);
+  if(ip ->ip_p != IPPROTO_UDP){
+    //不是UDP
+    kfree(buf);
+    return;
+  }
+  struct udp *udp = (struct udp *)(ip +1);
+  int dport = ntohs(udp ->dport);
+  int sport = ntohs(udp ->sport);
+  int ulen = ntohs(udp ->ulen) - sizeof(struct udp);
+  acquire(&portlock);
+  if(port_bindings[dport] == 0){
+    //没有绑定端口
+    release(&portlock);
+    kfree(buf);
+    return ;
+  }
+
+  struct udp_queue *queue = &udp_queues[dport];
+  if(queue ->count >= UDP_QUEUE_LIMIT){
+    //队列满了
+    release(&portlock);
+    kfree(buf);
+    return ;
+  }
+  struct udp_packet*packet;
+  if((packet = kalloc())== 0){
+    release(&portlock);
+    kfree(buf);
+    return ;
+  }
+  packet ->sip = ntohl(ip ->ip_src);
+  packet ->sport = sport;
+  packet ->len = ulen;
+  memmove(packet ->payload,(char *)udp +sizeof(struct udp),ulen);
+  queue -> packets[queue ->tail] = packet;
+  queue -> tail = (queue ->tail +1) % UDP_QUEUE_LIMIT;
+  queue -> count++;
+  release(&portlock);
+  kfree(buf);
+  wakeup(queue);
   
 }
 
